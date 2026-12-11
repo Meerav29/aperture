@@ -1,7 +1,7 @@
 # Autopilot queue — aperture
 
 Design: `grid-prophet/docs/superpowers/specs/2026-09-19-autopilot-design.md`
-Rotation: Mon / Wed / Fri. Base branch: `auto/queue`. Window: 2026-09-20 → 09-25.
+Rotation (window 2): Wed Oct 21 → Sun Oct 25, daily. Base branch: `auto/queue`. Window 2: 2026-10-20 → 10-26, tracking issue #101. (Window 1: 2026-09-20 → 10-19, issue #25, slices 1-6, all merged.)
 
 ## Read this before picking up a slice
 
@@ -9,7 +9,9 @@ Read [AGENTS.md](../../AGENTS.md), [docs/roadmap.md](../roadmap.md), and
 [docs/product-vision.md](../product-vision.md) first. They override this file on
 approach, on sequencing, and on what may be claimed.
 
-We are inside **Phase A — Dogfood gate (Sep 16 → Oct 9)**. Phase A's gate is
+**Window 2 note (2026-10-20):** the roadmap calendar puts us in Phase B (Oct 12 → Nov 6), but the Phase A gate has **not been recorded** (#87), and Meerav is keeping that decision. So window 2 stays on gate-neutral fixes: correctness bugs and test coverage that Phase A's stability work and every later phase need anyway. **Nothing in window 2 touches #9 or #7.** The text below describes window 1's Phase A framing and still governs what autopilot may claim.
+
+Window 1 was inside **Phase A — Dogfood gate (Sep 16 → Oct 9)**. Phase A's gate is
 five consecutive clean workdays in the dogfood log plus six evidenced Windows
 rows. **Autopilot cannot advance that gate and does not try.** Items 2 through 5
 of Phase A — hook enrichment on the owner's machine, live-host evidence, the
@@ -293,9 +295,67 @@ the log message only if it falls out of the change, and say so in the PR.
 
 ## slice-6 — Issue #50: `storage_health` discards the real error
 
-Status: todo
+Status: merged
+PR: [#92](https://github.com/Meerav29/aperture/pull/92) — merged to `auto/queue`
+by the review routine 2026-10-12 as `9c4b448`.
 Issue: [#50](https://github.com/Meerav29/aperture/issues/50)
-Code: `src-tauri/src/observer/` (`storage_health`)
+Code: `src-tauri/src/observer/` (`storage_health`), `src-tauri/src/commands.rs`
+
+All three criteria were verified against the diff rather than against the PR
+body, and all four of the PR's mutation claims were re-run independently in a
+Linux sandbox rather than taken on trust. CI was green on `843bd73` — both jobs,
+`rust` on `windows-latest`. The diff is 582 lines across 5 files, inside the
+600-line review cap, touches no lockfile, and touches nothing outside the slice.
+
+`reconcile_and_persist` now collects a `Vec<WriteFailure>` — one entry per failed
+durable write, carrying the error SQLite returned through `sanitize_db_error`
+(first line, capped at 200 chars via `hook_payload::shorten`) — and
+`storage_health` emits one clause per failure instead of a single fixed sentence.
+The carry-forward landed too: `migrate` issues an explicit `ROLLBACK` guarded on
+`is_autocommit()`, with a test that reads the version and rows back and then
+writes a new row on that same connection.
+
+**The mutations were re-run, not read.** Restoring the old generic sentence —
+precisely the pre-change tree — fails exactly the four tests that assert on error
+text (76 passed, 4 failed). `.take(1)` on the causes fails only
+`both_writes_failing_reports_both_errors_not_one`; `sanitize_db_error` returning
+`e.to_string()` raw fails only
+`a_long_or_multiline_sqlite_error_is_bounded_to_one_line`; deleting the
+`ROLLBACK` guard fails only
+`a_failed_migration_leaves_no_transaction_open_on_the_connection` (79 passed, 1
+failed each). No pre-existing test fails under any of the four, which is the
+claim that matters. `cargo test --locked` (80 passed) and `npm run build` (tsc
+clean, 34 modules) both ran green on the pristine head; `--locked` passing is
+independent confirmation that `Cargo.lock` is unchanged.
+
+The honesty bar is met and worth recording, since this is the slice where it
+would have been easiest to miss. Every failure the tests assert on is induced
+inside SQLite by the test itself (a read-only connection, a dropped table), and
+the PR says so unprompted — no host claim, no runtime-behavior claim, no
+validation status, no dogfood row, and `docs/validation/**`, `docs/roadmap.md`
+and `docs/goals.md` untouched. Using a read-only *connection* rather than the
+issue's suggested read-only *file* is the right call and is recorded as
+Decision 2: `set_permissions` induces nothing when the descriptor is already
+open for writing, and nothing at all when tests run as root.
+
+Two defects carried forward, neither blocking:
+
+- **`hook_payload::shorten` is widened to `pub`, not `pub(crate)`.** Both the PR
+  body and its `decisions.md` entry say `pub(crate)`. Because `hook_payload` is
+  a `pub mod` inside the `pub mod observer`, `pub` exports the helper from the
+  lib crate — wider than documented and wider than needed. A one-word fix for
+  the next slice that touches the file.
+- **The mutation table's pass counts are each inflated by the failure count.**
+  It reports "77 passed, 4 failed" and "80 passed, 1 failed" where a suite of 80
+  actually reports 76/4 and 79/1. Which tests fail, and that every pre-existing
+  test passes, are both exactly as stated — only the arithmetic is off.
+
+Still open from the PR's own "Observed, not changed", none of it this slice's
+job: the long doc comment above `fn plural` describes `storage_health`, so
+rustdoc attaches all of it to that two-line helper; and `"ok"` still means "no
+write failed", not "a write succeeded", so a database that quietly became
+unwritable while the app sat idle is not caught until there is something new to
+persist.
 
 Surface the real `rusqlite::Error` (as a sanitized message) in the health row
 instead of one generic string. A test proves two different failures produce two
@@ -305,10 +365,135 @@ record in `decisions.md` why not.
 
 ---
 
+# Window 2: 2026-10-20 → 10-26
+
+Slices come from the candidates in #100, filtered by the binding constraints
+above. #76 (CI fmt/clippy) was a candidate but is **excluded**: it edits
+`.github/workflows/`, which autopilot may not touch. #89 replaces it.
+
+## slice-7: Issue #99: `aperture-hook collect` wall-clock timeout
+
+Status: merged
+PR: [#105](https://github.com/Meerav29/aperture/pull/105) — merged to `auto/queue`
+by the review routine 2026-10-21 as `df1edd1`.
+
+All four criteria were verified against the diff. CI (`web`, and `rust` on
+`windows-latest`) was green on `ceb8671`. The review re-ran
+`cargo test --locked` in a Linux sandbox (lib 80, `durable_recovery` 1,
+`hook_bridge_cli` 2, all passed) and reproduced the PR's mutation: with
+`aperture-hook.rs` reverted to `auto/queue`, the new test fails with
+`helper still running 2.75s after spawn with stdin open (budget 750ms)`. That
+is evidence about code, not about a host: the 750 ms is provisional, nothing
+measured real helper latency, and the `docs/validation/**` half of #99's third
+criterion is still the owner's.
+
+Carried forward, not blocking: `process::exit` skips destructors, so a timeout
+mid-write can leave an `aperture-v1-*.tmp` in the spool that `poll` never
+cleans up and that counts toward the 4,096-entry cap (PR "Observed, not
+changed"; no issue filed yet).
+Issue: [#99](https://github.com/Meerav29/aperture/issues/99)
+
+Acceptance (from the issue; do not weaken):
+
+- [ ] The helper exits 0, with no stdout or stderr, within the budget when stdin never closes.
+- [ ] A test covers the hanging-stdin case.
+- [ ] The budget is stated in `docs/specification.md`. **Not** in
+      `docs/validation/**`: that half of the issue's third criterion is the
+      owner's. Say so in the PR. Choosing the budget "from data" needs real
+      hook latency measurements. Pick a provisional value, record it in
+      decisions.md as provisional, and leave the measurement to the owner.
+- [ ] No real provider session is launched to test it.
+
+## slice-8: Issue #95: oversized pasted-screenshot records mark Claude Code "degraded"
+
+Status: merged
+PR: [#106](https://github.com/Meerav29/aperture/pull/106) — merged to `auto/queue`
+by the review routine 2026-10-22 as `495480d`.
+
+Criteria 1-3 were verified against the diff; the optional fourth (turn-start
+recovery from the oversized line) was not attempted (decisions.md, slice-8 #3).
+CI (`web`, and `rust` on `windows-latest`) was green on `5795bd7`. The review
+re-ran `cargo test --locked` in a Linux sandbox (lib 83, `durable_recovery` 1,
+`hook_bridge_cli` 2, all passed) and reproduced the PR's main mutation: with
+`oversized += 1` reverted to `malformed += 1`, both new passive tests fail
+(81 passed, 2 failed). That is evidence about code, not about a host.
+
+Carried forward, not blocking: `state` is covered only through the pure
+`passive_state`, not through `poll` (the test can't isolate the real hook
+inbox). Pre-split `malformed` counts on existing installs stay malformed
+(decision 2), so the owner's real-transcript check needs a fresh transcript.
+Issue: [#95](https://github.com/Meerav29/aperture/issues/95)
+
+Acceptance (from the issue):
+
+- [ ] A valid record larger than `MAX_LINE` doesn't change the provider's health to `degraded`.
+- [ ] The oversized skip stays visible in the health detail. It isn't silently hidden.
+- [ ] A test covers a >1 MiB image-bearing user record. Synthesize it in the
+      test; don't commit a real transcript.
+- [ ] (Optional, per the issue) The turn-start event from such a record is still applied.
+
+## slice-9: Issues #51, #52, #53: reducer correctness
+
+Status: merged
+PR: [#108](https://github.com/Meerav29/aperture/pull/108) — merged to `auto/queue` by the review routine 2026-10-23 (`4a6f418`). CI (`rust` on windows-latest, `web`) green on `f0d881f`; the review re-ran `cargo test --lib` in a Linux sandbox (87 passed) and reverted each of the three fixes on its own: each fails exactly its own regression test (86 passed, 1 failed). Evidence about code only, not about a host.
+Issues: [#51](https://github.com/Meerav29/aperture/issues/51), [#52](https://github.com/Meerav29/aperture/issues/52), [#53](https://github.com/Meerav29/aperture/issues/53)
+
+One slice because all three are small, live in `hook_bridge.rs` / `passive.rs`,
+and each comes with one regression test. If the diff goes over 600 lines, ship
+#52 and #53 and leave #51 `todo` as slice-9b.
+
+Acceptance (one per issue):
+
+- [ ] #51: after two concurrent permission/question requests for different
+      tools, resolving the most recent one first leaves `blocked_on` naming a
+      tool that is still pending.
+- [ ] #52: an assistant message whose `content` has a non-question `tool_use`
+      block before an `AskUserQuestion` block still yields `Blocked` / `"explicit_input"`.
+- [ ] #53: replaying an earlier-timestamped line after a truncation reset
+      doesn't change `cwd` (or `host`) once a later value has been observed.
+
+## slice-10: Issue #45: IntegrationHealth test coverage
+
+Status: merged
+PR: [#110](https://github.com/Meerav29/aperture/pull/110) — merged to `auto/queue` by the review routine 2026-10-24 as `d8ffb47`.
+
+All three criteria were verified against the diff. CI (`web`, and `rust` on `windows-latest`) was green on `81b4102`. The review re-ran `cargo test --locked` in a Linux sandbox (lib 90, `durable_recovery` 1, `hook_bridge_cli` 2, all passed) and applied four of the PR's mutations itself, one at a time: dropping `*errors += 1` in `discover`'s `read_dir` branch fails only `a_missing_or_unreadable_root_degrades_only_its_own_provider` (89/1); dropping `malformed += cursor.malformed` in `poll` fails only `malformed_and_oversized_counts_reach_the_polled_detail` (89/1); removing the `no_sessions` branch fails `a_root_with_no_session_files_reports_no_sessions` and the slice-8 `oversized_records_alone_…` test (88/2); dropping `oversized += cursor.oversized` fails `malformed_and_oversized_…` and the same slice-8 test (88/2). The test-only `hook_inbox` seam leaves production on `hook_bridge::inbox()`. That is evidence about code, not about a host: a permission-denied root and the integration panel are the owner's to check (decision 2, review pack step 5).
+Issue: [#45](https://github.com/Meerav29/aperture/issues/45)
+
+Test-only, unless a test exposes a bug. In that case, fix it in the same PR and
+record it in decisions.md.
+
+Acceptance (from the issue):
+
+- [ ] A missing or inaccessible provider root yields `state == "degraded"` with
+      a non-empty `detail`, while the other provider simultaneously reports `"watching"`.
+- [ ] A provider root with zero session files yields `"no_sessions"`, not `"degraded"`.
+- [ ] Malformed or oversized records surface their count in `detail` rather than
+      being silently dropped. (Coordinate with slice-8, which changes the
+      oversized path. Test the behavior as it stands after slice-8 merged.)
+
+## slice-11: Issue #89: bundle the IBM Plex fonts locally
+
+Status: merged
+PR: [#111](https://github.com/Meerav29/aperture/pull/111), squash-merged into `auto/queue` as 25c9886 by the review routine 2026-10-25.
+Issue: [#89](https://github.com/Meerav29/aperture/issues/89)
+
+Acceptance (from the issue):
+
+- [ ] Fonts ship as local woff2 assets referenced through `@font-face`. No
+      `fonts.googleapis.com` / `gstatic` reference remains (grep evidence in the PR).
+- [ ] The OFL license is included in the repo.
+- [ ] `npm run build` passes, and the built `dist/` contains the font files.
+- [ ] "Renders identically with the network disabled" is a runtime check.
+      **Don't claim it.** Put it in the review pack for the owner.
+- [ ] Doesn't enable or edit the CSP (#60). That's a separate decision.
+
 ## Explicitly not in this queue
 
 - **#7** (Git repository/worktree identity) and **#9** (SessionKey contract) are
-  Phase B, starting Oct 12, and #18 argues they should follow slice 1 anyway.
+  Phase B. #9 rewrites the IPC contract and needs the owner's sign-off (#100).
+- **#87** (record the Phase A gate) is the owner's decision.
+- **#76** edits `.github/workflows/`, which autopilot may not touch.
 - **#11** (tray, notifications, filters, accessibility) is Phase C — December.
 - **#5**, **#4**, **#6**, **#13** need real-host or real-fixture evidence.
 - **#22** is in flight on another branch.

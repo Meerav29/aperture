@@ -19,6 +19,11 @@ struct Cursor {
     offset: u64,
     initial_len: u64,
     malformed: usize,
+    /// Complete lines over `MAX_LINE`, skipped unparsed. Kept apart from
+    /// `malformed` because a valid record can be this large (a user prompt
+    /// with pasted screenshots inlined as base64, #95), so it is not
+    /// evidence of a broken transcript.
+    oversized: usize,
     id: Option<String>,
     host: Option<Host>,
     created: Option<std::time::SystemTime>,
@@ -27,6 +32,9 @@ struct Cursor {
 pub struct Observer {
     roots: Vec<(String, PathBuf)>,
     cursors: HashMap<PathBuf, Cursor>,
+    /// Test-only replacement for `hook_bridge::inbox()`, so a test's `poll`
+    /// does not fold in this machine's real hook inbox. `None` in production.
+    hook_inbox: Option<PathBuf>,
 }
 
 impl Default for Observer {
@@ -47,11 +55,21 @@ impl Observer {
         Self {
             roots: vec![("claude_code".into(), claude), ("codex".into(), codex)],
             cursors: HashMap::new(),
+            hook_inbox: None,
         }
     }
 
+    #[cfg(test)]
+    fn with_hook_inbox(mut self, inbox: PathBuf) -> Self {
+        self.hook_inbox = Some(inbox);
+        self
+    }
+
     pub fn poll(&mut self, store: &mut Store) {
-        let hook_errors = super::hook_bridge::inbox()
+        let hook_errors = self
+            .hook_inbox
+            .clone()
+            .or_else(super::hook_bridge::inbox)
             .map(|root| super::hook_bridge::poll(&root, store))
             .unwrap_or(0);
         let mut health = Vec::new();
@@ -61,11 +79,15 @@ impl Observer {
             discover(root, &mut files, &mut errors, 0);
             files.sort();
             let mut malformed = 0;
+            let mut oversized = 0;
             for path in &files {
                 let initial = !self.cursors.contains_key(path);
                 let cursor = self.cursors.entry(path.clone()).or_default();
                 match read_file(path, provider, cursor, store, initial) {
-                    Ok(_) => malformed += cursor.malformed,
+                    Ok(_) => {
+                        malformed += cursor.malformed;
+                        oversized += cursor.oversized;
+                    }
                     Err(_) => errors += 1,
                 }
             }
@@ -80,15 +102,8 @@ impl Observer {
                 root: root.to_string_lossy().into_owned(),
                 files: files.len(),
                 last_event_at: last,
-                state: if errors > 0 || malformed > 0 {
-                    "degraded"
-                } else if files.is_empty() {
-                    "no_sessions"
-                } else {
-                    "watching"
-                }
-                .into(),
-                detail: format!("{errors} file read errors; {malformed} skipped records."),
+                state: passive_state(errors, malformed, files.len()).into(),
+                detail: passive_detail(errors, malformed, oversized),
             });
         }
         store.integrations = health;
@@ -125,6 +140,7 @@ impl Observer {
                     offset: r.offset,
                     initial_len: r.initial_len,
                     malformed: r.malformed as usize,
+                    oversized: r.oversized as usize,
                     id: r.session_id,
                     host: r.host.as_deref().map(host_from_str),
                     created: r
@@ -145,6 +161,7 @@ impl Observer {
                 offset: c.offset,
                 initial_len: c.initial_len,
                 malformed: c.malformed as u64,
+                oversized: c.oversized as u64,
                 session_id: c.id.clone(),
                 host: c.host.map(host_to_str),
                 created_ns: c
@@ -161,6 +178,31 @@ impl Observer {
             .find(|(_, root)| path.starts_with(root))
             .map(|(p, _)| p.clone())
     }
+}
+
+/// Oversized records are deliberately absent: only read errors and
+/// unparseable records mean the transcript could not be read as written.
+fn passive_state(errors: usize, malformed: usize, files: usize) -> &'static str {
+    if errors > 0 || malformed > 0 {
+        "degraded"
+    } else if files == 0 {
+        "no_sessions"
+    } else {
+        "watching"
+    }
+}
+
+/// Oversized skips stay in the detail even though they no longer degrade the
+/// row: the record's event was still not applied, and that loss is reported.
+fn passive_detail(errors: usize, malformed: usize, oversized: usize) -> String {
+    let mut detail = format!("{errors} file read errors; {malformed} skipped records.");
+    if oversized > 0 {
+        let records = if oversized == 1 { "record" } else { "records" };
+        detail += &format!(
+            " {oversized} oversized {records} over 1 MiB skipped unread (likely inline attachments such as pasted images); their events were not applied."
+        );
+    }
+    detail
 }
 
 fn discover(root: &Path, out: &mut Vec<PathBuf>, errors: &mut usize, depth: usize) {
@@ -212,6 +254,7 @@ fn read_file(
         cursor.host = None;
         cursor.initial_len = meta.len();
         cursor.malformed = 0;
+        cursor.oversized = 0;
     }
     if initial {
         cursor.initial_len = meta.len();
@@ -220,6 +263,7 @@ fn read_file(
     file.seek(SeekFrom::Start(cursor.offset))?;
     let mut reader = BufReader::new(file);
     let mut malformed = 0;
+    let mut oversized = 0;
     // Bounded per poll, with incomplete records left for the next poll.
     let mut consumed = 0;
     while consumed < 8 * 1024 * 1024 {
@@ -252,7 +296,7 @@ fn read_file(
         cursor.offset += total;
         consumed += total;
         if total > MAX_LINE as u64 {
-            malformed += 1;
+            oversized += 1;
             continue;
         }
         match serde_json::from_slice::<Value>(&bytes) {
@@ -271,6 +315,7 @@ fn read_file(
         }
     }
     cursor.malformed += malformed;
+    cursor.oversized += oversized;
     Ok(malformed)
 }
 
@@ -364,10 +409,17 @@ fn adapt(
                 "unknown",
             ),
             "assistant" => {
-                let tool = v
+                // Parallel tool calls share one message, so a question may sit
+                // behind unrelated tool_use blocks; it outranks them.
+                let tools: Vec<&Value> = v
                     .pointer("/message/content")
                     .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|b| b["type"] == "tool_use"));
+                    .map(|a| a.iter().filter(|b| b["type"] == "tool_use").collect())
+                    .unwrap_or_default();
+                let tool = tools
+                    .iter()
+                    .find(|b| b["name"] == "AskUserQuestion")
+                    .or_else(|| tools.first());
                 if let Some(tool) = tool {
                     let input = tool["name"] == "AskUserQuestion";
                     (
@@ -454,16 +506,23 @@ fn apply(store: &mut Store, provider: &str, path: &Path, event: Event, appended:
         s.native_id = event.id.clone();
         s
     });
+    // A stale line (e.g. replayed after a truncation reset) may fill a field
+    // nothing has supplied yet, but never overwrites one a later line set.
+    let stale = event.at < s.last_event_at;
     if let Some(cwd) = event.cwd {
-        s.cwd = cwd;
+        if !stale || s.cwd.is_empty() {
+            s.cwd = cwd;
+        }
     }
     if s.host == Host::Unknown {
         if let Some(h) = event.host {
             s.host = h;
         }
     }
-    s.transcript_path = Some(path.to_string_lossy().into_owned());
-    if event.at < s.last_event_at {
+    if !stale || s.transcript_path.is_none() {
+        s.transcript_path = Some(path.to_string_lossy().into_owned());
+    }
+    if stale {
         return;
     }
     // Permission hooks carry evidence absent from generic transcript entries.
@@ -758,6 +817,60 @@ mod tests {
     }
 
     #[test]
+    fn a_question_behind_another_tool_use_block_still_blocks() {
+        let ts = Utc::now().to_rfc3339();
+        let mut id = None;
+        let mut host = None;
+        let mut store = Store::default();
+        let parallel = json!({"type":"assistant","sessionId":"p","timestamp":ts,"message":{"content":[
+            {"type":"text","text":"redacted"},
+            {"type":"tool_use","name":"Read"},
+            {"type":"tool_use","name":"AskUserQuestion"}
+        ]}});
+        apply(
+            &mut store,
+            "claude_code",
+            Path::new("fixture"),
+            adapt("claude_code", &parallel, &mut id, &mut host).unwrap(),
+            true,
+        );
+        let s = &store.sessions["claude_code:p"];
+        assert_eq!(s.status, SessionStatus::Blocked);
+        assert_eq!(s.attention, "explicit_input");
+    }
+
+    #[test]
+    fn a_replay_after_truncation_does_not_revert_cwd_or_host() {
+        let root =
+            std::env::temp_dir().join(format!("aperture-passive-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("replay.jsonl");
+        let now = Utc::now();
+        let line = |at: chrono::DateTime<Utc>, cwd: &str, entrypoint: &str| {
+            json!({"type":"user","sessionId":"r","timestamp":at.to_rfc3339(),"cwd":cwd,
+                "entrypoint":entrypoint,"message":{"content":"redacted"}})
+            .to_string()
+        };
+        let earlier = line(now - chrono::Duration::seconds(30), "C:\\old", "cli");
+        let later = line(now, "C:\\new", "claude-vscode");
+        std::fs::write(&path, format!("{later}\n")).unwrap();
+        let mut cursor = Cursor::default();
+        let mut store = Store::default();
+        read_file(&path, "claude_code", &mut cursor, &mut store, false).unwrap();
+        assert_eq!(store.sessions["claude_code:r"].cwd, "C:\\new");
+        // Shorter rewrite: read_file resets to offset 0 and replays the old line.
+        std::fs::write(&path, format!("{earlier}\n")).unwrap();
+        read_file(&path, "claude_code", &mut cursor, &mut store, false).unwrap();
+        assert_eq!(cursor.offset, earlier.len() as u64 + 1);
+        let s = &store.sessions["claude_code:r"];
+        assert_eq!(s.cwd, "C:\\new");
+        assert_eq!(s.host, Host::VsCode);
+        assert_eq!(s.last_event_at, now);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn cursor_export_then_restore_round_trips_and_resumes_tailing() {
         let root = std::env::temp_dir().join(format!("aperture-cursor-rt-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -789,6 +902,237 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&root).unwrap();
+    }
+
+    /// A Claude Code `user` record shaped like the one in #95: three pasted
+    /// screenshots inlined as base64 `image` blocks, then the prompt text.
+    /// Synthesized, not copied from a real transcript, and well over 1 MiB.
+    fn screenshot_record(session: &str) -> String {
+        let image = |n: usize| json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(n)}});
+        let line = json!({"type":"user","sessionId":session,"timestamp":Utc::now().to_rfc3339(),"message":{"role":"user","content":[image(500_000), image(500_000), image(476_000), {"type":"text","text":"redacted"}]}}).to_string();
+        assert!(line.len() > MAX_LINE, "fixture must exceed MAX_LINE");
+        serde_json::from_str::<Value>(&line).expect("fixture must be valid JSON");
+        line
+    }
+
+    #[test]
+    fn an_oversized_screenshot_record_is_not_counted_as_malformed() {
+        let root = std::env::temp_dir().join(format!("aperture-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shots.jsonl");
+        let after = json!({"type":"assistant","sessionId":"shots","timestamp":Utc::now().to_rfc3339(),"message":{"content":[{"type":"tool_use","name":"Read"}]}}).to_string();
+        std::fs::write(&path, format!("{}\n{after}\n", screenshot_record("shots"))).unwrap();
+
+        let mut cursor = Cursor::default();
+        let mut store = Store::default();
+        let malformed = read_file(&path, "claude_code", &mut cursor, &mut store, true).unwrap();
+        assert_eq!((malformed, cursor.malformed, cursor.oversized), (0, 0, 1));
+        // The oversized line is skipped whole and the next record still lands.
+        assert_eq!(cursor.offset, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(
+            store.sessions["claude_code:shots"].activity.as_deref(),
+            Some("Tool: Read")
+        );
+
+        // An unparseable line still counts as malformed, beside the oversized one.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"not json\n").unwrap();
+        drop(file);
+        read_file(&path, "claude_code", &mut cursor, &mut store, false).unwrap();
+        assert_eq!((cursor.malformed, cursor.oversized), (1, 1));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn oversized_records_alone_do_not_degrade_but_stay_in_the_detail() {
+        assert_eq!(passive_state(0, 0, 1), "watching");
+        assert_eq!(passive_state(0, 1, 1), "degraded");
+        assert_eq!(passive_state(1, 0, 1), "degraded");
+        assert_eq!(passive_state(0, 0, 0), "no_sessions");
+        assert_eq!(
+            passive_detail(0, 0, 0),
+            "0 file read errors; 0 skipped records."
+        );
+        assert!(passive_detail(0, 0, 2).contains("2 oversized records over 1 MiB skipped"));
+        assert!(passive_detail(0, 0, 1).contains("1 oversized record over 1 MiB skipped"));
+
+        // Through `poll` and a cursor round trip: the oversized count reaches
+        // the health detail, separately from skipped records, and survives a
+        // restart. `state` through `poll`, with the real hook inbox swapped
+        // out, is covered by `malformed_and_oversized_counts_reach_the_polled_detail`.
+        let root =
+            std::env::temp_dir().join(format!("aperture-oversized-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("s.jsonl"),
+            format!("{}\n", screenshot_record("s")),
+        )
+        .unwrap();
+        let detail = |observer: &mut Observer| {
+            let mut store = Store::default();
+            observer.poll(&mut store);
+            store.integrations[0].detail.clone()
+        };
+        let mut first = Observer::new(root.clone(), root.join("codex-unused"));
+        let before = detail(&mut first);
+        assert!(
+            before.contains("0 skipped records. 1 oversized record"),
+            "{before}"
+        );
+        let mut second = Observer::new(root.clone(), root.join("codex-unused"));
+        second.restore_cursors(first.export_cursors());
+        let restored = detail(&mut second);
+        assert!(
+            restored.contains("0 skipped records. 1 oversized record"),
+            "{restored}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A scratch directory holding both provider roots, polled with a hook
+    /// inbox that does not exist so the real one cannot affect `state` (#45).
+    fn health_scratch(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("aperture-health-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn poll_health(root: &Path) -> Vec<IntegrationHealth> {
+        let mut observer = Observer::new(root.join("claude"), root.join("codex"))
+            .with_hook_inbox(root.join("no-hook-inbox"));
+        let mut store = Store::default();
+        observer.poll(&mut store);
+        store.integrations
+    }
+
+    fn write_codex_session(root: &Path) {
+        let ts = Utc::now().to_rfc3339();
+        let dir = root.join("codex").join("2026").join("10").join("24");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            json!({"type":"session_meta","timestamp":ts,"payload":{"id":"c1","cwd":"C:\\r"}}),
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"task_started"}}),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(dir.join("rollout-c1.jsonl"), body).unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_root_degrades_only_its_own_provider() {
+        let root = health_scratch("missing");
+        write_codex_session(&root);
+        // Claude's root does not exist at all.
+        let health = poll_health(&root);
+        let (claude, codex) = (&health[0], &health[1]);
+        assert_eq!(claude.provider, "claude_code");
+        assert_eq!(claude.state, "degraded");
+        assert_eq!(claude.files, 0);
+        assert!(
+            claude.detail.contains("1 file read errors"),
+            "{}",
+            claude.detail
+        );
+        assert_eq!(codex.provider, "codex");
+        assert_eq!(codex.state, "watching");
+        assert_eq!(codex.files, 1);
+        assert!(codex.last_event_at.is_some());
+        assert!(
+            codex
+                .detail
+                .contains("0 file read errors; 0 skipped records."),
+            "{}",
+            codex.detail
+        );
+
+        // A root path that is a file, not a directory, cannot be listed either.
+        std::fs::write(root.join("claude"), b"not a directory").unwrap();
+        let health = poll_health(&root);
+        assert_eq!(
+            (health[0].state.as_str(), health[1].state.as_str()),
+            ("degraded", "watching")
+        );
+        assert!(
+            health[0].detail.contains("1 file read errors"),
+            "{}",
+            health[0].detail
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_root_with_no_session_files_reports_no_sessions() {
+        let root = health_scratch("empty");
+        std::fs::create_dir_all(root.join("claude").join("C--empty-project")).unwrap();
+        std::fs::write(root.join("claude").join("notes.txt"), b"not a transcript").unwrap();
+        std::fs::create_dir_all(root.join("codex")).unwrap();
+        let health = poll_health(&root);
+        for h in &health {
+            assert_eq!(h.state, "no_sessions", "{}: {}", h.provider, h.detail);
+            assert_eq!(h.files, 0);
+            assert_eq!(h.last_event_at, None);
+            assert!(
+                h.detail.contains("0 file read errors; 0 skipped records."),
+                "{}",
+                h.detail
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_and_oversized_counts_reach_the_polled_detail() {
+        let root = health_scratch("records");
+        write_codex_session(&root);
+        let project = root.join("claude").join("C--p");
+        std::fs::create_dir_all(&project).unwrap();
+        // Only an oversized record: reported, but not degraded (#95).
+        std::fs::write(
+            project.join("big.jsonl"),
+            format!("{}\n", screenshot_record("big")),
+        )
+        .unwrap();
+        let health = poll_health(&root);
+        assert_eq!(health[0].state, "watching");
+        assert!(
+            health[0]
+                .detail
+                .contains("0 skipped records. 1 oversized record"),
+            "{}",
+            health[0].detail
+        );
+
+        // Two unparseable lines in another file degrade the row and are counted.
+        let ts = Utc::now().to_rfc3339();
+        let ok = json!({"type":"assistant","sessionId":"bad","timestamp":ts,"message":{"content":[{"type":"text","text":"hi"}]}});
+        std::fs::write(
+            project.join("bad.jsonl"),
+            format!("not json\n{ok}\n{{\"truncated\n"),
+        )
+        .unwrap();
+        let health = poll_health(&root);
+        assert_eq!(health[0].state, "degraded");
+        assert!(
+            health[0]
+                .detail
+                .contains("0 file read errors; 2 skipped records. 1 oversized record"),
+            "{}",
+            health[0].detail
+        );
+        assert_eq!(health[0].files, 2);
+        // The other provider's row is unaffected.
+        assert_eq!(health[1].state, "watching");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -85,6 +85,11 @@ Keep extension points small; a general plugin SDK is outside this release.
 For the Windows follow-up, add a small Rust helper that reads hook JSON,
 retains only observation metadata, writes to an Aperture-owned local inbox,
 emits no decision output, and exits successfully on collection failure.
+Its `collect` command has a wall-clock budget of 750 ms (`COLLECT_BUDGET`,
+provisional until helper latency is measured): if stdin has not closed or the
+inbox write has not finished by then, it exits 0 with no output and that event is
+dropped. The budget sits under the `"timeout": 1` its printed configuration
+requests.
 Configuration is printed for explicit manual merging; it must not replace
 existing provider settings. A future packaged installer must satisfy the
 configuration-safety contract below before it becomes an enabled feature.
@@ -261,6 +266,15 @@ identity/offset, buffer incomplete trailing lines, and handle truncation,
 replacement, malformed records, and inaccessible files. Debounce file events;
 use a 30-second reconciliation scan as a watcher fallback. Bound backfill
 concurrency to two files and prioritize active/recent sessions.
+
+Current behavior (#95): the passive reader caps a buffered transcript line at
+1 MiB. A complete line over the cap is skipped unread and counted as
+*oversized*, separately from unparseable lines. A valid record can exceed the
+cap (a Claude Code prompt with pasted screenshots inlined as base64), so
+oversized lines alone do not set a provider's health to `degraded`; read errors
+and unparseable lines still do. The oversized count stays in the health detail
+and persists with the file cursor, and the event on such a line is not applied.
+Counts persisted before this split cannot be separated and remain malformed.
 
 Keep raw transcripts in their original location. Retain normalized activity for
 seven days and historical summaries for 90 days by default; allow deletion of

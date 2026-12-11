@@ -504,3 +504,322 @@ Blast radius: `src-tauri/src/lib.rs` — one `eprintln!` format string and the
              tests and the `if` that gates the log are untouched, so the
              detection logic and when the line is emitted are unchanged. Only
              the words change.
+
+## 2026-10-12 — slice-6, PR #92
+Question:    Issue #50 asks for the real `rusqlite::Error` in the health row
+             "as a sanitized message" and does not say what sanitized means.
+             The text reaches a UI field rebuilt every reconcile cycle and
+             shipped in every snapshot event, so the answer settles both an
+             exposure question and a cost one.
+Chosen:      Two properties, and explicitly not a third. First line only, and
+             capped at 200 characters counted in `chars` — reusing
+             `hook_payload::shorten`, the helper the repo already uses to put
+             a string into a single-line field, widened from private to
+             `pub(crate)` rather than copied. The message text itself is
+             passed through exactly as SQLite produced it.
+             The reasoning for that pass-through, stated so it can be
+             disagreed with: SQLite's diagnostics name schema objects and
+             failure conditions — tables, columns, constraints, "attempt to
+             write a readonly database", "database or disk is full" — and do
+             not echo bound parameter values. The one parameter carrying user
+             content is the serialized `Session` blob in `save_summaries`,
+             which is bound and never interpolated. A `CannotOpen`/`IoErr`
+             message can name the database file path, and this same row
+             already publishes that path verbatim as its `root`, so it is not
+             new exposure.
+             That is an argument from how SQLite reports errors, not a
+             property any test here establishes. It stops holding for a
+             future caller that interpolates user content into SQL instead of
+             binding it, leaving only the cap. Said on `sanitize_db_error`
+             too, so the next person to add a write sees it.
+Rejected:    (a) A hand-mapped table of `ErrorCode` to friendly prose. It
+             discards what the issue asks to keep, and would have to collapse
+             every unmapped code to a generic string — the bug itself.
+             (b) Prefixing the `ErrorCode`'s `Debug` name. `rusqlite` maps
+             plain `SQLITE_ERROR` to `ErrorCode::Unknown`, so the commonest
+             case reads "Unknown: no such table: session_summaries" — a word
+             that says nothing in front of one that says everything. And
+             `Display` already falls back to the code's description ("Error
+             code 8: Attempt to write a readonly database") when SQLite
+             supplies no message, so the kind is covered where no message
+             carries it.
+             (c) Redacting path-like substrings. The database path is the only
+             path that can appear, and the row prints it already.
+Blast radius: `src-tauri/src/commands.rs` (`sanitize_db_error`,
+             `MAX_DB_ERROR_CHARS`) and one visibility keyword in
+             `hook_payload.rs`. Nothing persists — the health row is
+             recomputed every cycle and never written to SQLite.
+
+## 2026-10-12 — slice-6, PR #92
+Question:    Issue #50 wants "a test that forces a real write failure (e.g. a
+             read-only SQLite file, or a closed/invalid connection)". Which,
+             given it must fail deterministically on the Windows CI gate and
+             in a Linux sandbox running as root?
+Chosen:      A `#[cfg(test)]` `Db::open_read_only` using
+             `OpenFlags::SQLITE_OPEN_READ_ONLY`, so writes fail inside SQLite
+             for any user on any platform; plus a `#[cfg(test)]`
+             `drop_table_for_test` for a second, textually different error
+             ("no such table: …") on an ordinary read-write connection. The
+             issue's criterion is two different failures producing two
+             different messages, which needs two real failures. Both sit
+             alongside the four `#[cfg(test)]` `Db` methods already there.
+Rejected:    (a) The issue's own suggestion read literally — chmod the file
+             with `set_permissions`. It fails here two independent ways: the
+             connection's descriptor is already open for writing before the
+             mode changes, and this sandbox runs tests as root, where the mode
+             is not enforced at all. A test that passed on Windows and
+             silently did nothing on Linux is worse than no test.
+             (b) A read-only containing directory, to fail journal creation.
+             Same root problem, and it surfaces as `CannotOpen`/`IoErr`
+             rather than on the write.
+             (c) A mock or a trait over `Db`. The error has to be a real
+             `rusqlite::Error` for the rendering to mean anything.
+Blast radius: `src-tauri/src/observer/db.rs`, two `#[cfg(test)]` methods. No
+             production path reaches either and neither compiles into the
+             shipped binary.
+
+## 2026-10-12 — slice-6, PR #92
+Question:    The queue hands slice-6 slice-3's carry-forward: `migrate` issues
+             no explicit `ROLLBACK` after `execute_batch` fails, so the
+             connection keeps the transaction the generated `BEGIN` opened and
+             the unwind depends on the connection being dropped. "Add one with
+             a test, or record why not."
+Chosen:      Add it, guarded on `conn.is_autocommit()`. The guard is the part
+             worth arguing: it skips the `ROLLBACK` when the failure *was* the
+             `BEGIN`, or when SQLite already unwound the transaction itself,
+             so no statement is issued where there is nothing to roll back.
+             Its result is discarded — `e` is the failure worth returning, and
+             a rollback that cannot run leaves the next `Db::open` to find the
+             hot journal and recover, which is SQLite's own path.
+             The test asserts `is_autocommit()` after a failed migrate, the
+             observable form of the bug, then does what a caller keeping the
+             connection would do: read the version and rows back, and write a
+             new row, all on that same connection. Without the change the
+             first assertion fails. Worth recording that slice-3's
+             `a_failing_second_migration_leaves_an_already_migrated_database_intact`
+             passes with and against this change — exactly slice-3's point,
+             since it drops the connection and could never see this.
+Rejected:    (a) Recording why not. The condition is real for any future
+             caller and the fix is three lines with a failing test available,
+             so "why not" would be a scheduling argument, not a technical one.
+             (b) An unguarded `ROLLBACK`. It returns a spurious error in the
+             two cases above; issuing a statement known to be wrong documents
+             worse than not issuing it.
+             (c) Restructuring `migrate` onto `rusqlite`'s `Transaction`, whose
+             `Drop` rolls back. Tidier, but the `PRAGMA user_version` bump must
+             land in the same transaction as the DDL — the comment above the
+             batch says why — and rewriting that exceeds the carry-forward.
+Blast radius: `src-tauri/src/observer/db.rs`, `migrate`'s loop body. The
+             success path is unchanged: same `format!`, `?` became
+             `if let Err`. Only the error path differs, and only for a caller
+             that keeps the connection, of which production has none.
+
+## 2026-10-21 — slice-7, PR #105
+Question:    Issue #99 wants `aperture-hook collect` to give up after a
+             wall-clock budget, "e.g. 1-2 s", chosen "from data". There is no
+             data: helper latency per provider has not been measured (that is
+             Phase A item 2, the owner's). What value ships meanwhile?
+Chosen:      750 ms, **provisional**, as `hook_bridge::COLLECT_BUDGET`, stated
+             in `docs/specification.md`. The deciding fact is in the code, not
+             a measurement: the snippet `config` prints already asks each
+             provider for `"timeout": 1` on every hook. A budget at or above
+             that never fires before the provider's own limit (if the provider
+             honours it), so it would protect nothing the snippet does not.
+             750 ms leaves a quarter-second of the provider's second for the
+             helper's own process start and exit. The owner should replace it
+             once real `collect` latencies are recorded; if p99 turns out close
+             to 750 ms, the right move is raising both numbers together.
+Rejected:    (a) The issue's 1-2 s. Both are at or above the printed hook
+             timeout, so the watchdog would be dead code under the configuration
+             Aperture itself recommends.
+             (b) Something much tighter, like 250 ms. The normal path does a
+             directory listing of up to 4,096 entries, a file create and a
+             rename; on a cold disk or under AV scanning that can legitimately
+             take a few hundred ms, and every early exit is a lost event.
+             Losing events to guess-tuning is worse than a slightly late exit.
+Blast radius: One constant in `src-tauri/src/observer/hook_bridge.rs` and one
+             sentence in `docs/specification.md`. Changing the value is a
+             one-line edit; the test reads the constant, so it follows.
+
+## 2026-10-21 — slice-7, PR #105
+Question:    How does the helper enforce the budget, and how can a test prove
+             "exits within the budget" from outside the process?
+Chosen:      A watchdog thread started first thing in the `collect` arm of the
+             binary's `main`, which sleeps for the budget and calls
+             `process::exit(0)`. On the normal path `main` returns first and
+             the process ends with the thread still asleep. The test spawns the
+             real helper with `CARGO_BIN_EXE_aperture-hook`, writes half a
+             payload and keeps stdin open, then polls `try_wait`. It asserts
+             exit status 0, empty stdout and stderr, no published event, and an
+             elapsed time of at least the budget (it waited on stdin rather than
+             failing early). The upper bound is the budget plus 2 s of
+             `SPAWN_SLACK`: the helper measures its budget from its own start,
+             and an outside observer cannot separate that from process creation
+             on a loaded Windows runner. The slack is a test tolerance, not a
+             change to the budget, and is named and commented as such.
+Rejected:    (a) Making `collect` itself time-aware (reading stdin on a
+             separate thread with a channel timeout). It covers the read but not
+             a hung `create_dir_all`, `read_dir` or `rename`, which the issue
+             also names; only a process-level exit covers every step.
+             (b) Putting the watchdog in the library. `process::exit` from
+             library code would end the Tauri app or a test runner, so it
+             belongs in the helper binary alone.
+             (c) Asserting `elapsed < budget` with no slack. Process start on
+             `windows-latest` is not bounded, so the test would flake on the
+             one gate that counts, and a flaky test is quickly ignored.
+Blast radius: `src-tauri/src/bin/aperture-hook.rs` (`collect` arm, six lines)
+             and one new test in `src-tauri/tests/hook_bridge_cli.rs`.
+             `process::exit` runs no destructors, so a timeout during the inbox
+             write can leave an `aperture-v1-*.tmp` file. `poll` only reads
+             `.json` names, so it is never applied, but it is never cleaned up
+             either and counts toward the 4,096-entry soft cap. Recorded under
+             "Observed, not changed" in the PR, not fixed here.
+
+## 2026-10-22 — slice-8, PR #106
+Question:    Issue #95 wants oversized lines counted apart from unparseable
+             ones and kept visible in the health detail. Where does the new
+             count live? The existing `malformed` count persists with the file
+             cursor in SQLite.
+Chosen:      A separate `Cursor::oversized`, persisted through migration
+             `0002_cursor_oversized.sql`
+             (`ALTER TABLE file_cursors ADD COLUMN oversized INTEGER NOT NULL
+             DEFAULT 0`) and carried by `CursorRecord`, `save_cursors` and
+             `load_cursors`. The slice-3 migration tests now build "the next
+             migration" with `with_next(...)` and compare against `CURRENT`
+             instead of hard-coding version 1. Their assertions are otherwise
+             unchanged.
+Rejected:    (a) An in-memory-only count. After a restart the cursor resumes
+             past the oversized line, so the skip would vanish from the detail,
+             which is the "silently hidden" the issue forbids.
+             (b) Encoding both counts in the one `malformed` column. A hidden
+             format inside an integer is a worse migration cost than a column.
+Blast radius: `passive.rs` (`Cursor`, `poll`, `read_file`, cursor
+             export/restore), `db.rs` (`CursorRecord`, two queries, three
+             migration tests), one new SQL file. Reverting the code is safe
+             against a migrated database: queries name their columns and the
+             new one has a default. Dropping the column needs a new migration.
+
+## 2026-10-22 — slice-8, PR #106
+Question:    Cursors persisted before this change counted oversized lines as
+             `malformed`. What happens to those counts?
+Chosen:      They stay `malformed`, so the file keeps showing as `degraded`
+             until it is truncated or replaced, and the specification says so.
+             They can't be split without re-reading the file from offset 0,
+             which would replay history as current activity.
+Rejected:    Zeroing `malformed` in the migration. That would also erase real
+             parse failures, turning missing evidence into a clean state.
+Blast radius: Existing installs only. The owner should use a fresh transcript
+             to look at the new behavior (PR review pack).
+
+## 2026-10-22 — slice-8, PR #106
+Question:    Should the event on an oversized line still be applied (#95's
+             optional criterion)?
+Chosen:      No, not in this slice. The event is still dropped, and the health
+             detail says "their events were not applied". Claude Code writes
+             `timestamp` after `message`, so a bounded parse of the leading
+             bytes can't recover it. Scanning raw bytes for `"type":` is
+             ambiguous because content blocks carry their own `type` keys.
+Rejected:    (a) A byte-pattern scraper for `type`/`timestamp`/`sessionId`. It
+             is fragile, and a false match would manufacture an event.
+             (b) A streaming JSON parse that skips `image` payloads. This is
+             the correct route, but it is a new parsing path larger than this
+             slice. Left for a follow-up.
+Blast radius: None. The behavior is unchanged from before this slice.
+
+## 2026-10-23 — slice-9, PR #108
+Question:    When one of several pending hook requests resolves (#51), which
+             still-pending request should `blocked_on` name?
+Chosen:      The newest still-pending one, with `attention` and `activity`
+             following it (`permission` vs `explicit_input`). This keeps the
+             existing rule that `blocked_on` is the most recent request.
+             `Store.hook_pending` becomes an arrival-ordered
+             `Vec<Pending { id, tool, question }>` so the tool name is known.
+Rejected:    (a) The oldest pending one. The display would flip whenever a
+             newer request arrives and then resolves.
+             (b) Listing every pending tool. That changes `Session`'s
+             `blocked_on` shape, which is #9's contract.
+Blast radius: `hook_bridge.rs` (`apply`, new `Pending`/`push_pending`) and the
+             field type in `state.rs`. In memory only: nothing persisted, no
+             migration.
+
+## 2026-10-23 — slice-9, PR #108
+Question:    #53 suggests moving the ordering guard above the `cwd`/`host`/
+             `transcript_path` writes. Should a stale line be dropped
+             entirely?
+Chosen:      No. A stale line may fill a field that is still empty (`cwd`
+             empty, `transcript_path` `None`, host `Unknown`) but never
+             overwrites one. A hook event creates the session with an empty
+             `cwd` and the hook's timestamp, so transcript lines written just
+             before it are "stale" and a strict early return would leave `cwd`
+             empty until a later line supplies it (for Codex, the next
+             `turn_context`).
+Rejected:    Strict early return before all three writes, as the issue
+             proposes. It would meet the criterion but leave hook-first
+             sessions without a `cwd` longer.
+Blast radius: The top of `passive::apply`. Non-stale lines behave exactly as
+             before.
+
+## 2026-10-24 — slice-10, PR #110
+Question:    #45's tests need `state` asserted through `Observer::poll`, but
+             `poll` also reads this machine's real hook inbox
+             (`hook_bridge::inbox()`), and any inbox error forces every row to
+             `degraded`. Slice-8 left `state` unasserted for that reason. How
+             should a test isolate it?
+Chosen:      A private `hook_inbox: Option<PathBuf>` on `Observer`, set only
+             through a `#[cfg(test)]` `with_hook_inbox`. Tests point it at a
+             path that does not exist. In production it is always `None`, and
+             `poll` still calls `hook_bridge::inbox()` on every poll as before.
+Rejected:    (a) Setting `APERTURE_HOOK_DIR` in the test. Environment variables
+             are process-global and `cargo test` runs tests in parallel, so it
+             would race with every other test that polls.
+             (b) Asserting only `detail`, as slice-8 did. That leaves the issue's
+             `state` criteria untested.
+Blast radius: One private field and one test-only method in `passive.rs`. The
+             non-test code path is unchanged apart from where the inbox
+             lookup's result is read from. Reverting means deleting both.
+
+## 2026-10-24 — slice-10, PR #110
+Question:    How should a test produce an "inaccessible" provider root?
+Chosen:      A missing root, plus a root path that is a regular file rather than
+             a directory. Both make `read_dir` fail on every OS.
+Rejected:    Removing read permission with `chmod`. Root ignores mode bits (the
+             cloud sandbox runs as root), and Windows uses ACLs, so the test
+             would pass or fail depending on the host and not on the code.
+Blast radius: Tests only. A permission-denied root on a real host is still
+             untested here. It follows the same `read_dir` error branch in
+             `discover`, but this slice does not establish that on a host.
+
+## 2026-10-25 — slice-11, PR #111
+Question:    Where should the bundled IBM Plex files come from, and which version?
+Chosen:      The "complete" (unsplit) woff2 builds from IBM's own npm packages,
+             `@ibm/plex-sans@1.1.0` and `@ibm/plex-mono@1.1.0` (both published
+             2024-11-11), copied into `src/assets/fonts/`, with the package's
+             `LICENSE.txt` (the OFL 1.1 text, identical in both packages) as
+             `OFL.txt`. Only the faces `index.html` requested from Google Fonts:
+             Sans 400/500/600 and Mono 400/500, normal style.
+Rejected:    (a) Adding `@fontsource/*` or `@ibm/plex-*` as npm dependencies.
+             That adds a lockfile change and a dependency for five static files.
+             (b) `@ibm/plex-mono@2.5.0`, the newest Mono. It is a 2026 major
+             release with no matching Sans release, so Sans and Mono would come
+             from different Plex generations.
+             (c) Google's per-script subsets with `unicode-range`. Less to ship,
+             but it would recreate Google's subsetting by hand.
+Blast radius: About 290 KB of woff2 in the bundle. Google served the same
+             families, but which font version it served is not known here, so
+             glyph-level sameness is the owner's runtime check, not a claim.
+
+## 2026-10-25 — slice-11, PR #111
+Question:    The slice needs a test that fails without the change, but the repo
+             has no frontend test tooling (#24) and autopilot may not edit
+             `.github/workflows/`. Where does the test run?
+Chosen:      `scripts/check-local-fonts.mjs`, a dependency-free Node script run
+             as the last step of `npm run build`. It fails if
+             `fonts.googleapis.com` or `fonts.gstatic.com` appears in
+             `index.html`, `src/` or `dist/`, if any of the five faces is
+             missing from `dist/` or from the built CSS, or if `OFL.txt` is
+             missing. CI's existing `npm run build` steps run it.
+Rejected:    (a) A separate `npm test` script. CI does not call it, so it would
+             only run when someone remembers to.
+             (b) Adding vitest. That is #24's decision, not this slice's.
+Blast radius: `npm run build` now also fails on a remote font reference. The
+             script checks files, not rendering.
