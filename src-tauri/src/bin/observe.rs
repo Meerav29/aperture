@@ -1,5 +1,4 @@
-//! Diagnostic reader using the same adapters and reducer as the desktop.
-//! Emits summaries only. Does not launch or communicate with either provider.
+//! Diagnostic reader that emits summaries from provider transcripts.
 use aperture_lib::observer::{passive::Observer, state::Store};
 fn main() {
     let polls: usize = std::env::args()
@@ -9,7 +8,7 @@ fn main() {
     let mut observer = Observer::default();
     let mut store = Store::default();
     for i in 0..polls {
-        observer.poll(&mut store);
+        observer.poll_transcripts(&mut store);
         println!("{}", serde_json::to_string(&store.snapshot()).unwrap());
         if i + 1 < polls {
             std::thread::sleep(std::time::Duration::from_secs(2));
