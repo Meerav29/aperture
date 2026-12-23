@@ -81,6 +81,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin observe -- 10
 ```
 
 The diagnostic argument is the number of polls, two seconds apart. It prints
-summaries only. Closing Aperture or the diagnostic stops observation and has no
-connection to either provider process. Cached summaries/cursors are in memory;
-restart backfills history without claiming that old sessions are live.
+summaries from provider transcripts and leaves the hook inbox for the desktop
+app. The diagnostic keeps summaries and cursors in memory for that run.
+Closing Aperture or the diagnostic stops observation and has no effect on
+either provider process.

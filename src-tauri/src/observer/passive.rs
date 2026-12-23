@@ -72,6 +72,25 @@ impl Observer {
             .or_else(super::hook_bridge::inbox)
             .map(|root| super::hook_bridge::poll(&root, store))
             .unwrap_or(0);
+        self.poll_transcripts(store);
+        for integration in &mut store.integrations {
+            let last_hook = store.hook_activity.get(&integration.provider);
+            integration.detail = format!(
+                "Read-only files; debounced file watching, 5s reconcile. Optional hook metadata: {}. Permission requests are observations, not proof a dialog remains open. Process liveness unknown. {hook_errors} hook inbox errors. Provider settings untouched.",
+                last_hook.map(|at| format!("last received {}", at.to_rfc3339())).unwrap_or_else(|| "not observed; permission coverage unknown".into())
+            ) + &format!(" {}", integration.detail);
+            if hook_errors > 0 {
+                integration.state = "degraded".into();
+            }
+            if let Some(at) = last_hook {
+                integration.last_event_at =
+                    Some(integration.last_event_at.map_or(*at, |old| old.max(*at)));
+            }
+        }
+    }
+
+    /// Read provider transcripts without opening or consuming the hook inbox.
+    pub fn poll_transcripts(&mut self, store: &mut Store) {
         let mut health = Vec::new();
         for (provider, root) in &self.roots {
             let mut files = Vec::new();
@@ -107,20 +126,6 @@ impl Observer {
             });
         }
         store.integrations = health;
-        for integration in &mut store.integrations {
-            let last_hook = store.hook_activity.get(&integration.provider);
-            integration.detail = format!(
-                "Read-only files; debounced file watching, 5s reconcile. Optional hook metadata: {}. Permission requests are observations, not proof a dialog remains open. Process liveness unknown. {hook_errors} hook inbox errors. Provider settings untouched.",
-                last_hook.map(|at| format!("last received {}", at.to_rfc3339())).unwrap_or_else(|| "not observed; permission coverage unknown".into())
-            ) + &format!(" {}", integration.detail);
-            if hook_errors > 0 {
-                integration.state = "degraded".into();
-            }
-            if let Some(at) = last_hook {
-                integration.last_event_at =
-                    Some(integration.last_event_at.map_or(*at, |old| old.max(*at)));
-            }
-        }
         store.revision += 1;
     }
 
