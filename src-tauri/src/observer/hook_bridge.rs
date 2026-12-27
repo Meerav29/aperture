@@ -232,8 +232,70 @@ fn push_pending(
 ) {
     let id = id.unwrap_or_default();
     let pending = all.entry(key).or_default();
-    pending.retain(|p| p.id != id);
+    // Requests without an ID cannot be told apart, so each one is kept.
+    pending.retain(|p| p.id.is_empty() || p.id != id);
     pending.push(Pending { id, tool, question });
+}
+
+/// A tool call whose `PreToolUse` was seen and whose result was not.
+pub(crate) struct Call {
+    id: String,
+    tool: Option<String>,
+}
+
+/// Follow tool calls by ID. A `PermissionRequest` may arrive without a
+/// `tool_use_id` (Codex's hook reference lists none for it), while the
+/// `PreToolUse` before it is documented to carry one.
+fn track_call(calls: &mut std::collections::HashMap<String, Vec<Call>>, key: &str, e: &Event) {
+    let Some(id) = &e.tool_use_id else { return };
+    let started = e.event == "PreToolUse";
+    if !started && !is_tool_result(&e.event) {
+        return;
+    }
+    let open = calls.entry(key.to_owned()).or_default();
+    open.retain(|c| &c.id != id);
+    if started {
+        open.push(Call {
+            id: id.clone(),
+            tool: e.tool.clone(),
+        });
+    }
+}
+
+/// The ID of the only open call to `tool`. With several open the request could
+/// belong to any of them, so none is chosen.
+fn only_open_call(calls: Option<&Vec<Call>>, tool: Option<&str>) -> Option<String> {
+    let mut same = calls?.iter().filter(|c| c.tool.as_deref() == tool);
+    let id = same.next()?.id.clone();
+    same.next().is_none().then_some(id)
+}
+
+fn is_tool_result(event: &str) -> bool {
+    matches!(event, "PostToolUse" | "PostToolUseFailure")
+}
+
+/// Whether a tool result resolves a request of a blocked session, removing it
+/// from `pending`. An ID must match exactly. Tool names are weaker evidence,
+/// used only when there is no ID to compare: neither side has one, or nothing
+/// is tracked because the session was restored after a restart.
+fn resolves_request(
+    pending: Option<&mut Vec<Pending>>,
+    blocked_on: Option<&str>,
+    id: Option<&str>,
+    tool: Option<&str>,
+) -> bool {
+    let Some(pending) = pending.filter(|p| !p.is_empty()) else {
+        // The passive adapter stores its question as "Tool: <name>".
+        let waiting = blocked_on.map(|b| b.strip_prefix("Tool: ").unwrap_or(b));
+        return tool.is_some() && waiting == tool;
+    };
+    let found = match id {
+        Some(id) => pending.iter().position(|p| p.id == id),
+        None => pending
+            .iter()
+            .position(|p| p.id.is_empty() && tool.is_some() && p.tool.as_deref() == tool),
+    };
+    found.map(|i| pending.remove(i)).is_some()
 }
 
 fn apply(store: &mut Store, e: Event) {
@@ -250,6 +312,7 @@ fn apply(store: &mut Store, e: Event) {
         .entry(e.provider.clone())
         .and_modify(|at| *at = (*at).max(e.at))
         .or_insert(e.at);
+    track_call(&mut store.hook_calls, &key, &e);
     let s = store.sessions.entry(key.clone()).or_insert_with(|| {
         let mut s = Session::new(key.clone(), String::new(), e.at);
         s.provider = e.provider;
@@ -259,23 +322,38 @@ fn apply(store: &mut Store, e: Event) {
     if e.at < s.last_event_at {
         return;
     }
+    let is_question = e.tool.as_deref().is_some_and(|t| {
+        matches!(
+            t,
+            "AskUserQuestion"
+                | "request_user_input"
+                | "functions.request_user_input"
+                | "functions.request_user_input_async"
+        )
+    });
+    let was_blocked = s.status == SessionStatus::Blocked;
+    // Activity that leaves an older request in place says nothing about that
+    // request, so it must not make the alert look recent again.
+    if was_blocked && e.event == "PreToolUse" && !is_question {
+        return;
+    }
+    if was_blocked
+        && is_tool_result(&e.event)
+        && !resolves_request(
+            store.hook_pending.get_mut(&key),
+            s.blocked_on.as_deref(),
+            e.tool_use_id.as_deref(),
+            e.tool.as_deref(),
+        )
+    {
+        return;
+    }
     s.last_event_at = e.at;
     let age = (Utc::now() - e.at).num_seconds();
     s.live = (0..=60).contains(&age);
     s.observation = if s.live { "recent" } else { "history_only" }.into();
-    if matches!(e.event.as_str(), "PostToolUse" | "PostToolUseFailure")
-        && s.status == SessionStatus::Blocked
-    {
-        let Some(id) = e.tool_use_id.as_ref() else {
-            return;
-        };
-        let Some(pending) = store.hook_pending.get_mut(&key) else {
-            return;
-        };
-        let Some(i) = pending.iter().position(|p| &p.id == id) else {
-            return;
-        };
-        pending.remove(i);
+    if was_blocked && is_tool_result(&e.event) {
+        let pending = store.hook_pending.get(&key).map_or(&[][..], Vec::as_slice);
         // Still blocked: name the newest request that is actually pending.
         if let Some(p) = pending.last() {
             s.blocked_on = p.tool.clone();
@@ -290,24 +368,13 @@ fn apply(store: &mut Store, e: Event) {
             return;
         }
     }
-    let is_question = e.tool.as_deref().is_some_and(|t| {
-        matches!(
-            t,
-            "AskUserQuestion"
-                | "request_user_input"
-                | "functions.request_user_input"
-                | "functions.request_user_input_async"
-        )
-    });
     match e.event.as_str() {
         "PermissionRequest" => {
-            push_pending(
-                &mut store.hook_pending,
-                key,
-                e.tool_use_id.clone(),
-                e.tool.clone(),
-                false,
-            );
+            let id = e
+                .tool_use_id
+                .clone()
+                .or_else(|| only_open_call(store.hook_calls.get(&key), e.tool.as_deref()));
+            push_pending(&mut store.hook_pending, key, id, e.tool.clone(), false);
             s.status = SessionStatus::Blocked;
             s.attention = "permission".into();
             s.blocked_on = e.tool.clone();
@@ -326,9 +393,11 @@ fn apply(store: &mut Store, e: Event) {
             s.blocked_on = e.tool;
             s.activity = Some("Question requested".into());
         }
-        "PreToolUse" if s.status == SessionStatus::Blocked => {}
         name => {
             store.hook_pending.remove(&key);
+            if name != "PreToolUse" && !is_tool_result(name) {
+                store.hook_calls.remove(&key);
+            }
             s.attention = "unknown".into();
             s.blocked_on = None;
             let (status, activity) = match name {
@@ -432,6 +501,120 @@ mod tests {
         unrelated.tool_use_id = Some("different-call".into());
         apply(&mut store, unrelated);
         assert_eq!(store.sessions["codex:same"].status, SessionStatus::Blocked);
+    }
+
+    fn permission_without_id(provider: &str, tool: &str) -> Event {
+        let mut e = event(provider, "PermissionRequest", tool);
+        e.tool_use_id = None;
+        e
+    }
+
+    fn call(provider: &str, name: &str, tool: &str, id: &str) -> Event {
+        let mut e = event(provider, name, tool);
+        e.tool_use_id = Some(id.into());
+        e
+    }
+
+    #[test]
+    fn a_permission_without_an_id_is_resolved_by_the_call_it_belongs_to() {
+        for provider in ["claude_code", "codex"] {
+            let key = format!("{provider}:same");
+            let mut store = Store::default();
+            apply(&mut store, call(provider, "PreToolUse", "Bash", "1"));
+            apply(&mut store, permission_without_id(provider, "Bash"));
+            assert_eq!(store.sessions[&key].status, SessionStatus::Blocked);
+            apply(&mut store, call(provider, "PostToolUse", "Bash", "other"));
+            assert_eq!(store.sessions[&key].status, SessionStatus::Blocked);
+            apply(&mut store, call(provider, "PostToolUse", "Bash", "1"));
+            let s = &store.sessions[&key];
+            assert_eq!(s.status, SessionStatus::Working);
+            assert_eq!(s.attention, "unknown");
+            assert_eq!(s.blocked_on, None);
+        }
+    }
+
+    #[test]
+    fn a_permission_that_could_belong_to_two_open_calls_is_not_guessed() {
+        let mut store = Store::default();
+        apply(&mut store, call("codex", "PreToolUse", "Bash", "1"));
+        apply(&mut store, call("codex", "PreToolUse", "Bash", "2"));
+        apply(&mut store, permission_without_id("codex", "Bash"));
+        apply(&mut store, call("codex", "PostToolUse", "Bash", "2"));
+        assert_eq!(store.sessions["codex:same"].status, SessionStatus::Blocked);
+        // Calls from an earlier turn do not make the next one ambiguous.
+        apply(&mut store, event("codex", "Stop", ""));
+        apply(&mut store, call("codex", "PreToolUse", "Bash", "3"));
+        apply(&mut store, permission_without_id("codex", "Bash"));
+        apply(&mut store, call("codex", "PostToolUse", "Bash", "3"));
+        assert_eq!(store.sessions["codex:same"].status, SessionStatus::Working);
+    }
+
+    #[test]
+    fn results_without_ids_resolve_one_request_for_the_same_tool() {
+        let mut store = Store::default();
+        let result = |tool: &str| {
+            let mut e = event("codex", "PostToolUse", tool);
+            e.tool_use_id = None;
+            e
+        };
+        apply(&mut store, permission_without_id("codex", "Bash"));
+        apply(&mut store, permission_without_id("codex", "Edit"));
+        apply(&mut store, result("Read"));
+        assert_eq!(
+            store.sessions["codex:same"].blocked_on.as_deref(),
+            Some("Edit")
+        );
+        apply(&mut store, result("Edit"));
+        let s = &store.sessions["codex:same"];
+        assert_eq!(s.status, SessionStatus::Blocked);
+        assert_eq!(s.blocked_on.as_deref(), Some("Bash"));
+        apply(&mut store, result("Bash"));
+        assert_eq!(store.sessions["codex:same"].status, SessionStatus::Working);
+    }
+
+    fn restored(attention: &str, blocked_on: &str) -> Store {
+        let at = Utc::now() - chrono::Duration::minutes(5);
+        let mut s = Session::new("claude_code:same".into(), String::new(), at);
+        s.status = SessionStatus::Blocked;
+        s.attention = attention.into();
+        s.blocked_on = Some(blocked_on.into());
+        s.observation = "recent".into();
+        let mut store = Store::default();
+        store.restore_summaries(vec![s], Utc::now(), chrono::Duration::days(1));
+        store
+    }
+
+    #[test]
+    fn a_restored_request_is_cleared_by_a_result_from_the_same_tool() {
+        for (attention, blocked_on, tool) in [
+            ("permission", "Bash", "Bash"),
+            ("explicit_input", "AskUserQuestion", "AskUserQuestion"),
+            ("explicit_input", "Tool: AskUserQuestion", "AskUserQuestion"),
+        ] {
+            for name in ["PostToolUse", "PostToolUseFailure"] {
+                let mut store = restored(attention, blocked_on);
+                apply(&mut store, call("claude_code", name, tool, "1"));
+                let s = &store.sessions["claude_code:same"];
+                assert_eq!(s.status, SessionStatus::Working, "{blocked_on} {name}");
+                assert_eq!(s.attention, "unknown");
+                assert_eq!(s.blocked_on, None);
+            }
+        }
+    }
+
+    #[test]
+    fn activity_that_does_not_resolve_a_request_does_not_make_it_look_recent() {
+        let mut store = restored("permission", "Bash");
+        let before = store.sessions["claude_code:same"].last_event_at;
+        for name in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+            apply(&mut store, call("claude_code", name, "Read", "1"));
+            let s = &store.sessions["claude_code:same"];
+            assert_eq!(s.status, SessionStatus::Blocked);
+            assert_eq!(s.attention, "permission");
+            assert_eq!(s.observation, "stale");
+            assert!(!s.live);
+            assert_eq!(s.last_event_at, before);
+        }
     }
 
     #[test]
