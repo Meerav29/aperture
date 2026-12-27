@@ -1,5 +1,6 @@
 //! Read-only adapters for externally owned session logs. No provider commands or settings writes.
 use super::{
+    hook_bridge::{answer_questions, push_pending, Answered},
     model::{Host, IntegrationHealth, Session, SessionStatus},
     state::Store,
 };
@@ -332,6 +333,45 @@ struct Event {
     activity: String,
     attention: &'static str,
     host: Option<Host>,
+    /// Questions this record asks, as (tool-use or call ID, tool name).
+    asks: Vec<(String, String)>,
+    /// Tool-use or call IDs this record carries results for.
+    results: Vec<String>,
+}
+
+/// The questions a record asks and the calls it returns results for.
+/// `request_user_input_async` is not tracked: whether its output is the answer
+/// or only an acknowledgement is not known, so its output resolves nothing.
+fn requests(provider: &str, v: &Value) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut asks, mut results) = (Vec::new(), Vec::new());
+    if provider == "codex" {
+        let p = &v["payload"];
+        if let Some(id) = p["call_id"].as_str() {
+            match (p["type"].as_str(), p["name"].as_str()) {
+                (
+                    Some("function_call" | "custom_tool_call"),
+                    Some(name @ ("request_user_input" | "functions.request_user_input")),
+                ) => asks.push((id.into(), name.into())),
+                (Some("function_call_output" | "custom_tool_call_output"), _) => {
+                    results.push(id.into())
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+        for b in blocks {
+            if b["type"] == "tool_use" && b["name"] == "AskUserQuestion" {
+                asks.extend(
+                    b["id"]
+                        .as_str()
+                        .map(|id| (id.into(), "AskUserQuestion".into())),
+                );
+            } else if b["type"] == "tool_result" {
+                results.extend(b["tool_use_id"].as_str().map(str::to_owned));
+            }
+        }
+    }
+    (asks, results)
 }
 
 fn adapt(
@@ -452,6 +492,7 @@ fn adapt(
         };
         (state, text, attention, v["cwd"].as_str().map(str::to_owned))
     };
+    let (asks, results) = requests(provider, v);
     Some(Event {
         id: id.clone()?,
         at: v["timestamp"].as_str()?.parse().ok()?,
@@ -460,6 +501,8 @@ fn adapt(
         activity,
         attention,
         host: *host,
+        asks,
+        results,
     })
 }
 
@@ -530,9 +573,30 @@ fn apply(store: &mut Store, provider: &str, path: &Path, event: Event, appended:
     if stale {
         return;
     }
+    // A result with a question's own ID is the evidence that it was answered.
+    let answered = if s.status == SessionStatus::Blocked {
+        answer_questions(store.hook_pending.get_mut(&s.id), s, &event.results)
+    } else {
+        store.hook_pending.remove(&s.id);
+        Answered::None
+    };
+    for (id, tool) in event.asks {
+        push_pending(
+            &mut store.hook_pending,
+            s.id.clone(),
+            Some(id),
+            Some(tool),
+            true,
+        );
+    }
+    if matches!(answered, Answered::Partly) {
+        observe(s, event.at, appended);
+        return;
+    }
     // Permission hooks carry evidence absent from generic transcript entries.
     // Only a terminal lifecycle record or matching hook may resolve that wait.
-    if matches!(s.attention.as_str(), "permission" | "explicit_input")
+    if !matches!(answered, Answered::Fully)
+        && matches!(s.attention.as_str(), "permission" | "explicit_input")
         && !matches!(
             event.status,
             SessionStatus::Idle | SessionStatus::Ended | SessionStatus::Errored
@@ -552,9 +616,13 @@ fn apply(store: &mut Store, provider: &str, path: &Path, event: Event, appended:
         None
     };
     s.transcript_path = Some(path.to_string_lossy().into_owned());
-    s.last_event_at = event.at;
     s.started_at.get_or_insert(event.at);
-    let age = (Utc::now() - event.at).num_seconds();
+    observe(s, event.at, appended);
+}
+
+fn observe(s: &mut Session, at: DateTime<Utc>, appended: bool) {
+    s.last_event_at = at;
+    let age = (Utc::now() - at).num_seconds();
     s.live = appended && (0..=60).contains(&age);
     s.observation = if s.live { "recent" } else { "history_only" }.into();
 }
@@ -781,6 +849,140 @@ mod tests {
         );
         assert_eq!(store.sessions["codex:s"].status, SessionStatus::Idle);
         assert_eq!(store.sessions["codex:s"].attention, "unknown");
+    }
+
+    /// Feed records one second apart, ending now or later if the session was
+    /// already observed, and return the session.
+    fn feed<'a>(store: &'a mut Store, provider: &str, records: Vec<Value>) -> &'a Session {
+        let mut id = Some("q".to_string());
+        let mut host = None;
+        let key = format!("{provider}:q");
+        let mut start = Utc::now() - chrono::Duration::seconds(records.len() as i64);
+        if let Some(s) = store.sessions.get(&key) {
+            start = start.max(s.last_event_at);
+        }
+        for (i, mut v) in records.into_iter().enumerate() {
+            let at = start + chrono::Duration::seconds(i as i64 + 1);
+            v["timestamp"] = json!(at.to_rfc3339());
+            let event = adapt(provider, &v, &mut id, &mut host).unwrap();
+            apply(store, provider, Path::new("fixture"), event, true);
+        }
+        &store.sessions[&key]
+    }
+
+    fn claude_tool(name: &str, id: &str) -> Value {
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":name,"id":id}],"stop_reason":"tool_use"}})
+    }
+
+    fn claude_result(id: &str) -> Value {
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id}]}})
+    }
+
+    fn codex_item(kind: &str, name: Option<&str>, id: &str) -> Value {
+        json!({"type":"response_item","payload":{"type":kind,"name":name,"call_id":id}})
+    }
+
+    #[test]
+    fn an_answered_question_returns_to_working_for_both_providers() {
+        let cases = [
+            (
+                "claude_code",
+                claude_tool("AskUserQuestion", "ask"),
+                claude_result("ask"),
+                claude_tool("Bash", "run"),
+                "Tool: Bash",
+            ),
+            (
+                "codex",
+                codex_item("function_call", Some("request_user_input"), "ask"),
+                codex_item("function_call_output", None, "ask"),
+                codex_item("function_call", Some("shell"), "run"),
+                "Tool: shell",
+            ),
+        ];
+        for (provider, ask, answer, next, activity) in cases {
+            let mut store = Store::default();
+            let s = feed(&mut store, provider, vec![ask.clone()]);
+            assert_eq!(s.status, SessionStatus::Blocked);
+            assert_eq!(s.attention, "explicit_input");
+
+            let mut store = Store::default();
+            let s = feed(&mut store, provider, vec![ask.clone(), answer.clone()]);
+            assert_eq!(s.status, SessionStatus::Working, "{provider}");
+            assert_eq!(s.attention, "unknown");
+            assert_eq!(s.blocked_on, None);
+
+            let mut store = Store::default();
+            let s = feed(&mut store, provider, vec![ask, answer, next]);
+            assert_eq!(s.status, SessionStatus::Working, "{provider}");
+            assert_eq!(s.activity.as_deref(), Some(activity));
+            assert!((Utc::now() - s.last_event_at).num_seconds() < 5);
+            assert!(s.live);
+        }
+    }
+
+    #[test]
+    fn only_a_questions_own_result_answers_it() {
+        let mut store = Store::default();
+        let s = feed(
+            &mut store,
+            "claude_code",
+            vec![
+                claude_tool("Read", "read"),
+                claude_tool("AskUserQuestion", "one"),
+                claude_tool("AskUserQuestion", "two"),
+                claude_result("read"),
+                claude_result("one"),
+            ],
+        );
+        assert_eq!(s.status, SessionStatus::Blocked);
+        assert_eq!(s.attention, "explicit_input");
+        assert_eq!(s.blocked_on.as_deref(), Some("AskUserQuestion"));
+        let s = feed(&mut store, "claude_code", vec![claude_result("two")]);
+        assert_eq!(s.status, SessionStatus::Working);
+    }
+
+    #[test]
+    fn the_output_of_an_async_question_does_not_count_as_its_answer() {
+        let mut store = Store::default();
+        let name = Some("functions.request_user_input_async");
+        let s = feed(
+            &mut store,
+            "codex",
+            vec![
+                codex_item("function_call", name, "ask"),
+                codex_item("function_call_output", None, "ask"),
+            ],
+        );
+        assert_eq!(s.status, SessionStatus::Blocked);
+    }
+
+    #[test]
+    fn a_transcript_result_does_not_resolve_a_hook_permission() {
+        let mut store = Store::default();
+        feed(&mut store, "claude_code", vec![claude_tool("Bash", "run")]);
+        let s = store.sessions.get_mut("claude_code:q").unwrap();
+        s.status = SessionStatus::Blocked;
+        s.attention = "permission".into();
+        push_pending(
+            &mut store.hook_pending,
+            "claude_code:q".into(),
+            Some("run".into()),
+            Some("Bash".into()),
+            false,
+        );
+        let s = feed(
+            &mut store,
+            "claude_code",
+            vec![
+                claude_tool("AskUserQuestion", "ask"),
+                claude_result("ask"),
+                claude_result("run"),
+            ],
+        );
+        assert_eq!(s.status, SessionStatus::Blocked);
+        assert_eq!(s.attention, "permission");
+        assert_eq!(s.blocked_on.as_deref(), Some("Bash"));
     }
 
     #[test]
