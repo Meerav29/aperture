@@ -213,6 +213,14 @@ use idempotent state updates and transcript reconciliation. Reject known older
 turn/sequence updates; where order cannot be established, downgrade conflicting
 status to unknown and reconcile. Never claim guaranteed ordering across providers.
 
+Current behavior (#125, #134): in a Claude Code transcript, a `user` record whose
+whole text is an interruption marker ends the turn as idle, "Turn interrupted".
+Records of a local slash command or `!` shell command, and their output, do not
+start a turn and leave the session as it was. Every other `user` record still
+counts as a prompt or tool result. `/compact` summaries and assistant stop
+reasons other than `end_turn` have no rule yet, because no real record of either
+has been captured.
+
 Verified new transcript appends and supported hooks can establish observed
 activity. Historical replay establishes metadata/counts only after adapter
 validation; it cannot overwrite newer observation status. Missing approval

@@ -334,6 +334,48 @@ struct Event {
     host: Option<Host>,
 }
 
+/// What a Claude Code `user` record says about the turn. The record type is
+/// also used for interruptions and for commands Claude Code runs itself.
+#[derive(Debug, PartialEq)]
+enum UserRecord {
+    /// A prompt or a tool result: the model has work to do.
+    Input,
+    Interrupted,
+    /// A local command or its output. No model turn follows from it.
+    LocalCommand,
+}
+
+/// Only shapes seen in real transcripts are listed (see the
+/// `claude-turn-boundaries.jsonl` fixture); anything else is input.
+fn classify_user(v: &Value) -> UserRecord {
+    let content = &v["message"]["content"];
+    let text = match content.as_array().map(Vec::as_slice) {
+        Some([only]) => only["text"].as_str(),
+        Some(_) => None,
+        None => content.as_str(),
+    };
+    let Some(text) = text else {
+        return UserRecord::Input;
+    };
+    // A command that prompts the model starts with <command-message> instead.
+    const LOCAL: [&str; 4] = [
+        "<command-name>",
+        "<local-command-stdout>",
+        "<bash-input>",
+        "<bash-stdout>",
+    ];
+    if matches!(
+        text,
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+    ) {
+        UserRecord::Interrupted
+    } else if LOCAL.iter().any(|tag| text.starts_with(tag)) {
+        UserRecord::LocalCommand
+    } else {
+        UserRecord::Input
+    }
+}
+
 fn adapt(
     provider: &str,
     v: &Value,
@@ -408,11 +450,17 @@ fn adapt(
             *id = Some(native.into());
         }
         let (state, text, attention) = match kind {
-            "user" if v["isMeta"].as_bool() != Some(true) => (
-                SessionStatus::Working,
-                "Prompt or tool result received".into(),
-                "unknown",
-            ),
+            "user" if v["isMeta"].as_bool() != Some(true) => match classify_user(v) {
+                UserRecord::Input => (
+                    SessionStatus::Working,
+                    "Prompt or tool result received".into(),
+                    "unknown",
+                ),
+                UserRecord::Interrupted => {
+                    (SessionStatus::Idle, "Turn interrupted".into(), "unknown")
+                }
+                UserRecord::LocalCommand => return None,
+            },
             "assistant" => {
                 // Parallel tool calls share one message, so a question may sit
                 // behind unrelated tool_use blocks; it outranks them.
@@ -591,6 +639,81 @@ mod tests {
             assert_eq!(s.observation, "history_only");
             assert_eq!(s.cwd, "C:\\fixture");
         }
+    }
+
+    /// Record shapes copied from public, real Claude Code transcripts, with all
+    /// text except the markers replaced. Sources are in the fixture README.
+    fn turn_boundary_fixture(name: &str) -> Vec<Value> {
+        include_str!("../../tests/fixtures/claude-turn-boundaries.jsonl")
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["sessionId"] == name)
+            .collect()
+    }
+
+    /// Apply records in order and return the status and activity after each.
+    fn replay(provider: &str, records: &[Value]) -> Vec<(SessionStatus, String)> {
+        let mut store = Store::default();
+        let mut id = Some("s".to_string());
+        let mut host = None;
+        let mut seen = Vec::new();
+        for v in records {
+            if let Some(event) = adapt(provider, v, &mut id, &mut host) {
+                apply(&mut store, provider, Path::new("fixture"), event, true);
+            }
+            let s = store.sessions.values().next().expect("a session");
+            seen.push((s.status, s.activity.clone().unwrap_or_default()));
+        }
+        seen
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_idle_for_both_providers() {
+        let codex = [
+            json!({"type":"event_msg","timestamp":"2026-10-21T19:20:31Z","payload":{"type":"task_started"}}),
+            json!({"type":"event_msg","timestamp":"2026-10-21T19:20:47Z","payload":{"type":"turn_aborted"}}),
+        ];
+        let interrupted = (SessionStatus::Idle, "Turn interrupted".to_string());
+        assert_eq!(replay("codex", &codex)[1], interrupted);
+
+        let plain = replay("claude_code", &turn_boundary_fixture("interrupted"));
+        assert_eq!(plain[0].0, SessionStatus::Working);
+        assert_eq!(plain[1], interrupted);
+        // The prompt queued behind the interruption starts the next turn.
+        assert_eq!(plain[2].0, SessionStatus::Working);
+
+        let tool = replay("claude_code", &turn_boundary_fixture("interrupted-tool"));
+        assert_eq!(tool[1].0, SessionStatus::Working);
+        assert_eq!(tool[2], interrupted);
+    }
+
+    #[test]
+    fn local_commands_leave_an_idle_session_idle() {
+        let seen = replay("claude_code", &turn_boundary_fixture("local-command"));
+        assert_eq!(seen.len(), 5);
+        for (status, activity) in seen {
+            assert_eq!(status, SessionStatus::Idle);
+            assert_eq!(activity, "Turn complete");
+        }
+    }
+
+    #[test]
+    fn prompts_that_only_mention_a_marker_still_start_a_turn() {
+        for text in [
+            "why does it say [Request interrupted by user]?",
+            "[Request interrupted by user] keeps showing up",
+            "what is <command-name> for?",
+            "<command-message>init is analyzing</command-message>\n<command-name>/init</command-name>",
+        ] {
+            for content in [json!(text), json!([{"type":"text","text":text}])] {
+                let v = json!({"type":"user","message":{"content":content}});
+                assert_eq!(classify_user(&v), UserRecord::Input, "{text}");
+            }
+        }
+        // Tool output is not text of the record, whatever it contains.
+        let result = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t","content":"[Request interrupted by user]"}]}});
+        assert_eq!(classify_user(&result), UserRecord::Input);
     }
 
     #[test]
