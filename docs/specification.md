@@ -200,6 +200,14 @@ last observed turn finished and the session is available for another prompt;
 | Session ended | ended; clear attention and active work |
 | Child lifecycle | Update child; never mark parent complete merely because a child stopped |
 
+Current behavior (#130): the passive reader remembers the ID of each question it
+sees in a transcript (`AskUserQuestion`, `request_user_input`) and clears it when
+the result with the same ID appears. Other results leave the question pending,
+and a transcript result never clears a hook-observed permission. IDs are held in
+memory only, so a question that was pending when Aperture restarted still
+clears at the end of the turn. The output of `request_user_input_async` is not
+treated as an answer, because what it represents is not known.
+
 Not every tool failure is a failed turn. Unknown events can refresh observation
 metadata but cannot arbitrarily change activity status. Represent concurrent
 pending requests separately and retain blocked until all relevant requests

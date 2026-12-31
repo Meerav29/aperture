@@ -215,6 +215,53 @@ fn owned_name(name: &str) -> bool {
         })
 }
 
+/// Name a request that is still pending as what the session is blocked on.
+fn show_pending(s: &mut Session, p: &Pending) {
+    s.blocked_on = p.tool.clone();
+    (s.attention, s.activity) = if p.question {
+        ("explicit_input".into(), Some("Question requested".into()))
+    } else {
+        (
+            "permission".into(),
+            Some("Permission requested; confirm in original app".into()),
+        )
+    };
+}
+
+/// What a transcript's results did to a blocked session's questions.
+pub(super) enum Answered {
+    /// No tracked question was answered.
+    None,
+    /// One was, but another request is still pending and is now shown.
+    Partly,
+    /// One was, and nothing else is pending.
+    Fully,
+}
+
+/// Remove the questions that `ids` answer. Permissions are left alone: only a
+/// matching hook or the end of the turn resolves those.
+pub(super) fn answer_questions(
+    pending: Option<&mut Vec<Pending>>,
+    s: &mut Session,
+    ids: &[String],
+) -> Answered {
+    let Some(pending) = pending else {
+        return Answered::None;
+    };
+    let before = pending.len();
+    pending.retain(|p| !(p.question && ids.contains(&p.id)));
+    if pending.len() == before {
+        return Answered::None;
+    }
+    match pending.last() {
+        Some(p) => {
+            show_pending(s, p);
+            Answered::Partly
+        }
+        None => Answered::Fully,
+    }
+}
+
 /// One unresolved permission or question request, in arrival order per session.
 pub(crate) struct Pending {
     id: String,
@@ -223,7 +270,7 @@ pub(crate) struct Pending {
 }
 
 /// Record a request; a repeated ID moves to the end rather than duplicating.
-fn push_pending(
+pub(super) fn push_pending(
     all: &mut std::collections::HashMap<String, Vec<Pending>>,
     key: String,
     id: Option<String>,
@@ -356,15 +403,7 @@ fn apply(store: &mut Store, e: Event) {
         let pending = store.hook_pending.get(&key).map_or(&[][..], Vec::as_slice);
         // Still blocked: name the newest request that is actually pending.
         if let Some(p) = pending.last() {
-            s.blocked_on = p.tool.clone();
-            (s.attention, s.activity) = if p.question {
-                ("explicit_input".into(), Some("Question requested".into()))
-            } else {
-                (
-                    "permission".into(),
-                    Some("Permission requested; confirm in original app".into()),
-                )
-            };
+            show_pending(s, p);
             return;
         }
     }
