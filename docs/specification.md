@@ -206,6 +206,17 @@ pending requests separately and retain blocked until all relevant requests
 resolve or the turn ends. Aggregate children in details and counts without
 duplicating them as unrelated top-level sessions.
 
+Current behavior (#127): the optional hook path matches a tool result to its
+request by tool-use ID. A permission request may arrive without that ID (Codex's
+hook reference lists none for it), and then takes the ID of the one open call to
+the same tool, as announced by its earlier `PreToolUse`. If several are open, or none was seen,
+the request has no ID and stays pending until the turn ends. Tool names are
+weaker evidence and are used only when there is no ID to compare: neither side
+has one, or the blocked session was restored after a restart and its requests
+are no longer tracked. Hook activity that leaves a request in place does not
+refresh that session's observation. Which installed versions send these fields
+is not established by this rule.
+
 Deduplicate by source event ID when available. Forwarders assign an ingestion
 ID, which does not prove uniqueness of the underlying provider event. Where
 source IDs/sequences are absent, avoid incrementing counters from hook arrivals;

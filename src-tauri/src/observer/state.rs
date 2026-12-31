@@ -47,6 +47,7 @@ fn idle_past(s: &Session, now: DateTime<Utc>, max_idle: Duration) -> bool {
 pub struct Store {
     pub(crate) hook_activity: HashMap<String, chrono::DateTime<Utc>>,
     pub(crate) hook_pending: HashMap<String, Vec<super::hook_bridge::Pending>>,
+    pub(crate) hook_calls: HashMap<String, Vec<super::hook_bridge::Call>>,
     pub revision: u64,
     pub integrations: Vec<super::model::IntegrationHealth>,
     pub(crate) sessions: HashMap<String, Session>,
@@ -218,6 +219,8 @@ impl Store {
 
     pub fn remove(&mut self, id: &str) {
         self.sessions.remove(id);
+        self.hook_pending.remove(id);
+        self.hook_calls.remove(id);
         self.revision += 1;
     }
 
